@@ -225,6 +225,95 @@ class ActionAttack(Action):
         maxs = [(1.0 - m) / s for m, s in zip(mean, std)]
         return (float(min(mins)), float(max(maxs)))
 
+    def _get_query_num(self, model):
+        return model.module.query_num if hasattr(model, "module") else model.query_num
+
+    def _reset_query_num(self, model):
+        if hasattr(model, "module"):
+            model.module.query_num = 0
+        else:
+            model.query_num = 0
+
+    def _pred_label(self, model, x_np):
+        x = torch.from_numpy(x_np).float()
+        if x.dim() == 3:
+            x = x.unsqueeze(0)
+        device = next(model.parameters()).device
+        x = x.to(device)
+        with torch.no_grad():
+            out = model(x)
+            return int(out.argmax(dim=1).item())
+
+    def _cheap_near_boundary(self, model, x_np, clip_min, clip_max):
+        y0 = self._pred_label(model, x_np)
+        flips = 0
+        for _ in range(self.args.filter_trials):
+            noise = np.random.normal(0.0, self.args.filter_sigma, size=x_np.shape).astype(np.float32)
+            x_try = np.clip(x_np + noise, clip_min, clip_max)
+            if self._pred_label(model, x_try) != y0:
+                flips += 1
+                if flips >= self.args.filter_flip_th:
+                    return True
+        return False
+
+    def _seed_nearest_flip(self, model, x_np, clip_min, clip_max, seed_dirs):
+        y0 = self._pred_label(model, x_np)
+        best_adv = None
+        best_dist = None
+
+        for _ in range(seed_dirs):
+            d = np.random.normal(size=x_np.shape).astype(np.float32)
+            d_norm = np.linalg.norm(d.reshape(-1)) + 1e-12
+            d = d / d_norm
+
+            step = float(self.args.filter_sigma)
+            x_try = np.clip(x_np + step * d, clip_min, clip_max)
+
+            flipped = False
+            for _ in range(self.args.seed_steps):
+                if self._pred_label(model, x_try) != y0:
+                    flipped = True
+                    break
+                step *= 2.0
+                x_try = np.clip(x_np + step * d, clip_min, clip_max)
+
+            if not flipped:
+                continue
+
+            lo, hi = 0.0, step
+            for _ in range(self.args.seed_binsearch_steps):
+                mid = (lo + hi) / 2.0
+                xm = np.clip(x_np + mid * d, clip_min, clip_max)
+                if self._pred_label(model, xm) != y0:
+                    hi = mid
+                else:
+                    lo = mid
+
+            adv = np.clip(x_np + hi * d, clip_min, clip_max)
+            dist = float(np.linalg.norm((adv - x_np).reshape(-1), ord=2))
+
+            if best_dist is None or dist < best_dist:
+                best_dist = dist
+                best_adv = adv
+
+        return best_adv  # may be None
+
+    def qe_generate(self, model, hsj_attack, x_torch):
+        x_np = x_torch.detach().cpu().numpy().astype(np.float32)
+        clip_min, clip_max = self._get_clip_values()
+
+        if getattr(self.args, "qe_mode", "baseline") == "baseline":
+            return hsj_attack.generate(x=x_np)
+
+        near = self._cheap_near_boundary(model, x_np, clip_min, clip_max)
+        dirs = self.args.seed_dirs if near else max(4, self.args.seed_dirs // 4)
+
+        adv = self._seed_nearest_flip(model, x_np, clip_min, clip_max, dirs)
+
+        if adv is None:
+            return hsj_attack.generate(x=x_np)
+
+        return adv
 
     def obtain_distences(self, distance_type, name):
         import eagerpy as ep
@@ -244,8 +333,10 @@ class ActionAttack(Action):
         else:
             raise Exception('')
         for i in range(len(df)):
-            dataset.loc[len(dataset)] = [dis(df.loc[i][0], df.loc[i][1])[0], dis(df.loc[i][0], df.loc[i][2])[0],
-                                         dis(df.loc[i][1], df.loc[i][2])[0], df.loc[i][-1]]
+            dataset.loc[len(dataset)] = [dis(df.iloc[i, 0], df.iloc[i, 1])[0],
+dis(df.iloc[i, 0], df.iloc[i, 2])[0],
+dis(df.iloc[i, 1], df.iloc[i, 2])[0],
+df.iloc[i, -1]]
         return dataset
 
     def _generate_test_case(self, index):
@@ -287,7 +378,7 @@ class ActionAttack(Action):
         self.clf = svm.SVC()  # (C=0.8, kernel='rbf', gamma=10, decision_function_shape='ovr')
         self.clf.fit(attack_train_dataset.iloc[:, 0:3], attack_train_dataset.iloc[:, -1])
 
-        self.logistic = LogisticRegression(random_state=0, solver='lbfgs', max_iter=400, multi_class='ovr', n_jobs=1)
+        self.logistic = LogisticRegression(random_state=0, solver='lbfgs', max_iter=400, n_jobs=1)
         self.logistic.fit(attack_train_dataset.iloc[:, 0:3], attack_train_dataset.iloc[:, -1])
         torch.save(self.logistic, self.attack_path + self.dataset_name + '/' + self.dataset_name + '_attack_model')
 
@@ -371,7 +462,8 @@ class ActionAttackScratch(ActionAttack):
 
             save_name_original = save_path + 'original_S' + str(sample_index)
 
-            model_original = torch.load(save_name_original)
+            model_original = torch.load(save_name_original, weights_only=False)
+
             if hasattr(model_original, "module"):
                 model_original.module.query_num = 0
             else:
@@ -401,7 +493,8 @@ class ActionAttackScratch(ActionAttack):
                 n += 1
 
                 save_name_unlearning = save_path + 'unlearning_S' + str(sample_index) + '_' + str(unlearning_set_index)
-                model_unlearning = torch.load(save_name_unlearning)
+                model_unlearning = torch.load(save_name_unlearning, weights_only=False)
+
                 if not hasattr(model_unlearning, 'query_num'):
                     model_unlearning.query_num = 0
                 model_unlearning.eval()
@@ -425,7 +518,7 @@ class ActionAttackScratch(ActionAttack):
                 test_pos_case, _ = self._generate_test_case(unlearning_indices)
 
                 start = time.time()
-                adv_before_pos = attack_original.generate(x=np.array(test_pos_case))
+                adv_before_pos = self.qe_generate(model_original, attack_original, test_pos_case)
                 elapsed = time.time() - start
                 q_count_orig = model_original.module.query_num if hasattr(model_original, 'module') else model_original.query_num
                 if hasattr(model_original, 'module'): model_original.module.query_num = 0
@@ -433,7 +526,7 @@ class ActionAttackScratch(ActionAttack):
                 csv_writer.writerow([sample_index, unlearning_set_index, 1, "original", elapsed, q_count_orig])
 
                 start = time.time()
-                adv_after_pos = attack_unlearning.generate(x=np.array(test_pos_case))
+                adv_after_pos = self.qe_generate(model_unlearning, attack_unlearning, test_pos_case)
                 elapsed = time.time() - start
                 q_count_unlearn = model_unlearning.module.query_num if hasattr(model_unlearning, 'module') else model_unlearning.query_num
                 if hasattr(model_unlearning, 'module'): model_unlearning.module.query_num = 0
@@ -450,7 +543,7 @@ class ActionAttackScratch(ActionAttack):
 
                 # --- original model (non-member)
                 start = time.time()
-                adv_before_neg = attack_original.generate(x=np.array(test_neg_case))
+                adv_before_neg = self.qe_generate(model_original, attack_original, test_neg_case)
                 elapsed = time.time() - start
 
                 q_count_orig_neg = model_original.module.query_num if hasattr(model_original, "module") else model_original.query_num
@@ -463,7 +556,7 @@ class ActionAttackScratch(ActionAttack):
 
                 # --- unlearning model (non-member)
                 start = time.time()
-                adv_after_neg = attack_unlearning.generate(x=np.array(test_neg_case))
+                adv_after_neg = self.qe_generate(model_unlearning, attack_unlearning, test_neg_case)
                 elapsed = time.time() - start
 
                 q_count_unlearn_neg = model_unlearning.module.query_num if hasattr(model_unlearning, "module") else model_unlearning.query_num
@@ -595,14 +688,14 @@ class ActionAttackSisa(ActionAttack):
                 test_pos_case, _ = self._generate_test_case(unlearning_index)
 
                 start = time.time()
-                adv_before_pos = attack_original.generate(x=np.array(test_pos_case))
+                adv_before_pos = self.qe_generate(original_model, attack_original, test_pos_case)
                 elapsed = time.time() - start
                 q_sisa = original_model.query_num
                 original_model.query_num = 0
                 csv_writer.writerow([sample_index, unlearning_set_index, 1, "original", elapsed, q_sisa])
 
                 start = time.time()
-                adv_after_pos = attack_unlearning.generate(x=np.array(test_pos_case))
+                adv_after_pos  = self.qe_generate(unlearning_model, attack_unlearning, test_pos_case)
                 elapsed = time.time() - start
                 q_sisa_un = unlearning_model.query_num
                 unlearning_model.query_num = 0
@@ -618,7 +711,7 @@ class ActionAttackSisa(ActionAttack):
 
                 # --- original model (non-member)
                 start = time.time()
-                adv_before_neg = attack_original.generate(x=np.array(test_neg_case))
+                adv_before_neg = self.qe_generate(original_model, attack_original, test_neg_case)
                 elapsed = time.time() - start
 
                 q_sisa_neg = original_model.query_num
@@ -627,7 +720,7 @@ class ActionAttackSisa(ActionAttack):
 
                 # --- unlearning model (non-member)
                 start = time.time()
-                adv_after_neg = attack_unlearning.generate(x=np.array(test_neg_case))
+                adv_after_neg  = self.qe_generate(unlearning_model, attack_unlearning, test_neg_case)
                 elapsed = time.time() - start
 
                 q_sisa_un_neg = unlearning_model.query_num

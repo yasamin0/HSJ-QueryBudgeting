@@ -114,6 +114,7 @@ class LeNet(nn.Module):
     def forward(self, x):
         # x是输入数据，是一个tensor
         # 正向传播
+        x = x.float()
         self.query_num += 1
         x = self.conv1(x)
         x = self.conv2(x)
